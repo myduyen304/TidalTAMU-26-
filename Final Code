@@ -1,0 +1,497 @@
+#!/usr/bin/env python
+# coding: utf-8
+
+# In[10]:
+
+
+# =============================================================================
+# 24h Hackathon MVP - Pipeline ILI Data Alignment & Corrosion Growth
+# =============================================================================
+
+import pandas as pd
+import numpy as np
+from scipy.spatial.distance import cdist
+# ────────────────────────────────────────────────
+# CONFIGURATION
+# ────────────────────────────────────────────────
+
+FILE_PATH = r"C:\Users\myduy\OneDrive\Desktop\Spring 2026\TidalTAMU\ILIDataV2.xlsx"
+
+# Years (for growth rate calculation)
+YEAR_OLD = 2015
+YEAR_NEW = 2022
+YEARS_BETWEEN = YEAR_NEW - YEAR_OLD
+
+# Matching tolerances
+DIST_TOL_FT          = 150      # max acceptable distance difference
+CLOCK_TOL_HOURS      = 2.5      # ±2.5 hours = ±75°
+CLOCK_WEIGHT         = 0.7       # importance of clock vs distance
+MAX_COST_THRESHOLD   = 1.8      # combined cost filter
+
+
+# In[24]:
+
+
+# =============================================================================
+# Quick pipeline length estimation from loaded sheets
+# =============================================================================
+
+def get_max_distance(df, year):
+    # Possible distance column names
+    possible_cols = [
+        'log dist. [ft]', 'Log Dist. [ft]', 'ILI Wheel Count [ft.]',
+        'ILI Wheel Count \n[ft.]', 'distance', 'Dist.'
+    ]
+    for col in possible_cols:
+        if col in df.columns:
+            max_val = pd.to_numeric(df[col], errors='coerce').max()
+            if pd.notna(max_val):
+                return max_val, col
+    return None, None
+
+# Calculate for each year
+lengths = {}
+for year, df in [(2007, df_old), (2015, df_2015 if 'df_2015' in globals() else df_new), (2022, df_new)]:
+    if df is not None:
+        max_dist, col_used = get_max_distance(df, year)
+        if max_dist is not None:
+            lengths[year] = {'max_ft': max_dist, 'column': col_used}
+
+# Display results
+print("Pipeline length estimation from available data:")
+for year, info in lengths.items():
+    miles = info['max_ft'] / 5280
+    print(f"  {year}: {info['max_ft']:.2f} ft  ≈ {miles:.2f} miles  (column: {info['column']})")
+
+if lengths:
+    avg_ft = np.mean([info['max_ft'] for info in lengths.values()])
+    print(f"\nApproximate overall segment length: {avg_ft:.0f} ft ≈ {avg_ft/5280:.2f} miles")
+
+
+# In[11]:
+
+
+# ────────────────────────────────────────────────
+# 1. Ingest datasets
+# ────────────────────────────────────────────────
+
+df_old = pd.read_excel(FILE_PATH, sheet_name=str(YEAR_OLD))
+df_new = pd.read_excel(FILE_PATH, sheet_name=str(YEAR_NEW))
+
+print(f"Loaded: {YEAR_OLD} → {len(df_old):,} rows")
+print(f"Loaded: {YEAR_NEW} → {len(df_new):,} rows")
+
+# ────────────────────────────────────────────────
+# Helper - normalize clock position to decimal hours (0–12)
+# ────────────────────────────────────────────────
+
+def normalize_clock(clock):
+    if pd.isna(clock):
+        return np.nan
+    s = str(clock).strip().replace(' ', '')
+    if ':' in s:
+        parts = s.split(':')
+        h = float(parts[0]) % 12
+        m = float(parts[1]) if len(parts) > 1 else 0
+        return h + m / 60
+    try:
+        val = float(s)
+        return val % 12
+    except:
+        return np.nan
+
+
+# In[12]:
+
+
+# ────────────────────────────────────────────────
+# 2. Align reference points (girth welds)
+# ────────────────────────────────────────────────
+
+dist_col_old = 'Log Dist. [ft]'
+dist_col_new = 'ILI Wheel Count \n[ft.]'
+
+gw_old = df_old[df_old['Event Description'].str.contains('GirthWeld', na=False)].copy()
+gw_new = df_new[df_new['Event Description'].str.contains('Girth Weld', na=False)].copy()
+
+gw_old = gw_old.dropna(subset=[dist_col_old])
+gw_new = gw_new.dropna(subset=[dist_col_new])
+
+print(f"Girth welds: {YEAR_OLD} = {len(gw_old)}, {YEAR_NEW} = {len(gw_new)}")
+
+# Nearest neighbor matching
+dists_gw = cdist(gw_old[[dist_col_old]].values, gw_new[[dist_col_new]].values)
+matches_gw = dists_gw.argmin(axis=1)
+
+matched_gw = pd.DataFrame({
+    'dist_old': gw_old[dist_col_old].values,
+    'dist_new': gw_new.iloc[matches_gw][dist_col_new].values,
+    'diff_ft': gw_old[dist_col_old].values - gw_new.iloc[matches_gw][dist_col_new].values
+})
+
+global_offset = matched_gw['diff_ft'].mean()
+print(f"Global offset (mean diff): {global_offset:.3f} ft")
+print(matched_gw['diff_ft'].describe())
+
+
+# In[13]:
+
+
+# ────────────────────────────────────────────────
+# 3. Distance correction function (piecewise linear)
+# ────────────────────────────────────────────────
+
+anchors_old = matched_gw['dist_old'].sort_values().values
+anchors_new = matched_gw.loc[matched_gw['dist_old'].sort_values().index, 'dist_new'].values
+
+def correct_distance(dist_old):
+    if len(anchors_old) < 2:
+        return dist_old + global_offset
+    
+    i = np.searchsorted(anchors_old, dist_old) - 1
+    if i < 0:
+        i = 0
+    if i >= len(anchors_old) - 1:
+        i = len(anchors_old) - 2
+    
+    d1_old, d2_old = anchors_old[i], anchors_old[i+1]
+    d1_new, d2_new = anchors_new[i], anchors_new[i+1]
+    
+    if d2_old == d1_old:
+        return d1_new
+    
+    frac = (dist_old - d1_old) / (d2_old - d1_old)
+    return d1_new + frac * (d2_new - d1_new)
+
+
+# In[14]:
+
+
+# ────────────────────────────────────────────────
+# 4. Match anomalies (metal loss / clusters / dents)
+# ────────────────────────────────────────────────
+
+anomaly_keywords_old = 'metal loss|cluster|dent'
+anomaly_keywords_new = 'Metal Loss|Dent'
+
+ml_old = df_old[df_old['Event Description'].str.contains(anomaly_keywords_old, case=False, na=False)].copy()
+ml_new = df_new[df_new['Event Description'].str.contains(anomaly_keywords_new, case=False, na=False)].copy()
+
+print(f"Anomalies: {YEAR_OLD} = {len(ml_old):,}, {YEAR_NEW} = {len(ml_new):,}")
+
+# Apply correction
+ml_old['dist_corrected'] = ml_old[dist_col_old].apply(correct_distance)
+
+# Normalize clock
+ml_old['clock_norm'] = ml_old["O'clock"].apply(normalize_clock)
+ml_new['clock_norm'] = ml_new["O'clock\n[hh:mm]"].apply(normalize_clock)
+
+# Matching matrices
+dist_mat = cdist(ml_old[['dist_corrected']].values, ml_new[[dist_col_new]].values)
+clock_mat = np.abs(cdist(ml_old[['clock_norm']].values, ml_new[['clock_norm']].values))
+clock_mat = np.minimum(clock_mat, 12 - clock_mat)  # circular
+
+# Combined cost
+norm_dist = dist_mat / DIST_TOL_FT
+norm_clock = clock_mat / CLOCK_TOL_HOURS
+cost = norm_dist + CLOCK_WEIGHT * norm_clock
+
+# Best match per old anomaly
+best_idx = cost.argmin(axis=1)
+min_cost = cost.min(axis=1)
+
+
+# In[15]:
+
+
+# ────────────────────────────────────────────────
+# 5. Build matched dataset + growth rates
+# ────────────────────────────────────────────────
+
+matched = pd.DataFrame({
+    'dist_old_raw': ml_old[dist_col_old],
+    'dist_old_corrected': ml_old['dist_corrected'],
+    'dist_new': ml_new.iloc[best_idx][dist_col_new].values,
+    'dist_diff_ft': dist_mat[np.arange(len(best_idx)), best_idx],
+    'clock_old': ml_old['clock_norm'],
+    'clock_new': ml_new.iloc[best_idx]['clock_norm'].values,
+    'clock_diff_h': clock_mat[np.arange(len(best_idx)), best_idx],
+    'cost': min_cost,
+    # Core measurements
+    'depth_old_%': ml_old['Depth [%]'],
+    'depth_new_%': ml_new.iloc[best_idx]['Metal Loss Depth \n[%]'].values,
+    'length_old_in': ml_old['Length [in]'],
+    'length_new_in': ml_new.iloc[best_idx]['Length [in]'].values,
+    'width_old_in': ml_old['Width [in]'],
+    'width_new_in': ml_new.iloc[best_idx]['Width [in]'].values,
+})
+
+# Growth rates
+matched['depth_growth_%']   = matched['depth_new_%'] - matched['depth_old_%']
+matched['length_growth_in'] = matched['length_new_in'] - matched['length_old_in']
+matched['width_growth_in']  = matched['width_new_in'] - matched['width_old_in']
+
+matched['depth_growth_rate_%_yr']   = matched['depth_growth_%'] / YEARS_BETWEEN
+matched['length_growth_rate_in_yr'] = matched['length_growth_in'] / YEARS_BETWEEN
+matched['width_growth_rate_in_yr']  = matched['width_growth_in'] / YEARS_BETWEEN
+
+
+# In[16]:
+
+
+# ────────────────────────────────────────────────
+# 6. Flag exceptions & filter good matches
+# ────────────────────────────────────────────────
+
+# Good matches
+good = matched[
+    (matched['dist_diff_ft'] < DIST_TOL_FT) &
+    (matched['clock_diff_h'] < CLOCK_TOL_HOURS) &
+    (matched['cost'] < MAX_COST_THRESHOLD)
+].copy()
+
+# Flags
+good['match_quality'] = pd.cut(
+    good['cost'],
+    bins=[0, 0.8, 1.3, np.inf],
+    labels=['High', 'Medium', 'Low']
+)
+
+print(f"\nGood matches: {len(good)} / {len(matched)} anomalies")
+
+# ────────────────────────────────────────────────
+# Output results
+# ────────────────────────────────────────────────
+
+# Save
+good.to_csv("matched_anomalies_growth.csv", index=False)
+print("Saved: matched_anomalies_growth.csv")
+
+# Summary
+print("\nSummary of growth rates (good matches only):")
+print(good[[
+    'depth_growth_rate_%_yr',
+    'length_growth_rate_in_yr',
+    'width_growth_rate_in_yr'
+]].describe())
+
+# Show best 10 matches
+print("\nTop 10 best matches (lowest cost):")
+print(good.sort_values('cost').head(10)[[
+    'dist_diff_ft', 'clock_diff_h', 'cost',
+    'depth_old_%', 'depth_new_%', 'depth_growth_%',
+    'depth_growth_rate_%_yr', 'match_quality'
+]])
+
+
+# In[18]:
+
+
+# =============================================================================
+# 7. RAPID GROWTH DETECTION - Abduction-inspired scoring
+#    (Detect fast-growing defects with explainable plausibility)
+# =============================================================================
+
+# ────────────────────────────────────────────────
+# 7.1 Abduction-style plausibility score
+#     Higher score = better explanation that new defect is the grown version of old
+# ────────────────────────────────────────────────
+def abduction_growth_score(row):
+    """
+    Returns plausibility score (0–1) how well the new measurement is explained
+    as growth from the old one.
+    """
+    depth_delta = row['depth_new_%'] - row['depth_old_%']
+    
+    # Distance match (already filtered, but still weighted)
+    dist_score = max(0, 1 - (row['dist_diff_ft'] / DIST_TOL_FT)) ** 2
+    
+    # Growth signal (we want positive growth, especially large)
+    growth_score = min(1.0, max(0.0, depth_delta / 25.0))  # >25% = very strong signal
+    
+    # Size stability (length & width shouldn't change too drastically)
+    len_ratio = min(row['length_old_in'], row['length_new_in']) /                 max(row['length_old_in'], row['length_new_in'] + 1e-6)
+    wid_ratio = min(row['width_old_in'], row['width_new_in']) /                 max(row['width_old_in'], row['width_new_in'] + 1e-6)
+    size_stability = (len_ratio + wid_ratio) / 2
+    
+    # Clock match (already filtered, but included for completeness)
+    clock_score = max(0, 1 - (row['clock_diff_h'] / CLOCK_TOL_HOURS))
+    
+    # Combined abduction plausibility
+    score = (
+        0.35 * dist_score +           # strong positional match
+        0.40 * growth_score +         # growth is the main signal we care about
+        0.15 * size_stability +       # size should be reasonably consistent
+        0.10 * clock_score            # orientation match
+    )
+    
+    return round(score, 3)
+
+
+# Apply to good matches
+good = good.copy()  # avoid SettingWithCopyWarning
+good['abduction_score'] = good.apply(abduction_growth_score, axis=1)
+
+# Add growth rate in mils/year (assuming average wall thickness ~0.375–0.5 in)
+# 1% depth ≈ 3.75–5 mils depending on WT → rough approximation
+good['depth_growth_mpy'] = (good['depth_growth_%'] / 100 * 450) / YEARS_BETWEEN   # 450 mils ≈ average WT
+
+
+# ────────────────────────────────────────────────
+# 7.2 Flag rapid growth candidates
+# ────────────────────────────────────────────────
+RAPID_GROWTH_THRESHOLD_PCT   = 10.0     # % depth increase
+RAPID_GROWTH_THRESHOLD_MPY   = 5.0      # mils per year (adjust based on your data)
+MIN_ABDUCTION_SCORE          = 0.65
+
+rapid_growth = good[
+    (good['depth_growth_%'] >= RAPID_GROWTH_THRESHOLD_PCT) &
+    (good['depth_growth_mpy'] >= RAPID_GROWTH_THRESHOLD_MPY) &
+    (good['abduction_score'] >= MIN_ABDUCTION_SCORE) &
+    (good['match_quality'].isin(['High', 'Medium']))
+].copy()
+
+rapid_growth['risk_level'] = pd.cut(
+    rapid_growth['depth_growth_mpy'],
+    bins=[0, 8, 15, np.inf],
+    labels=['Moderate', 'High', 'Critical']
+)
+
+print(f"\nFound {len(rapid_growth)} rapid growth candidates "
+      f"(>{RAPID_GROWTH_THRESHOLD_PCT}% depth increase, abduction ≥ {MIN_ABDUCTION_SCORE})")
+
+
+# ────────────────────────────────────────────────
+# 7.3 Simple prioritization (inspired by Agenda-Based Systems)
+#     Sort by combined risk (growth × plausibility × current depth)
+# ────────────────────────────────────────────────
+if not rapid_growth.empty:
+    rapid_growth['risk_priority'] = (
+        rapid_growth['depth_growth_mpy'] *
+        rapid_growth['abduction_score'] *
+        (rapid_growth['depth_new_%'] / 100)
+    )
+    
+    rapid_growth = rapid_growth.sort_values('risk_priority', ascending=False).reset_index(drop=True)
+    
+    # Show top dangerous defects
+    print("\nTop 10 highest priority rapid growth defects:")
+    display_cols = [
+        'dist_old_corrected', 'dist_new', 'dist_diff_ft',
+        'depth_old_%', 'depth_new_%', 'depth_growth_%',
+        'depth_growth_mpy', 'abduction_score', 'risk_level',
+        'match_quality'
+    ]
+    print(rapid_growth[display_cols].head(10).to_string(index=False))
+    
+    # Save alerts
+    rapid_growth.to_csv("rapid_growth_alerts.csv", index=False)
+    print("\nSaved: rapid_growth_alerts.csv")
+else:
+    print("No rapid growth defects detected with current thresholds.")
+
+
+# ────────────────────────────────────────────────
+# 7.4 Optional: Summary statistics of rapid growers
+# ────────────────────────────────────────────────
+if not rapid_growth.empty:
+    print("\nRapid growth summary:")
+    print(rapid_growth[[
+        'depth_growth_%', 'depth_growth_mpy', 'abduction_score',
+        'length_growth_in', 'width_growth_in'
+    ]].describe().round(2))
+
+
+# In[19]:
+
+
+# ─── Interactive Plotly version ───
+import plotly.express as px
+import plotly.graph_objects as go
+
+fig = px.scatter(
+    rapid_growth,
+    x='dist_new',
+    y='depth_growth_mpy',
+    size='abduction_score',
+    color='depth_growth_mpy',
+    hover_data={
+        'dist_new': ':.1f',
+        'depth_old_%': ':.1f',
+        'depth_new_%': ':.1f',
+        'depth_growth_%': ':.1f',
+        'depth_growth_mpy': ':.1f',
+        'abduction_score': ':.2f',
+        'risk_level': True
+    },
+    color_continuous_scale='OrRd',
+    title='Rapid Growth Defects (2022 vs 2015)<br>Size = Abduction Score • Color = Growth Rate (mpy)',
+    labels={
+        'dist_new': 'Pipeline Distance (ft)',
+        'depth_growth_mpy': 'Depth Growth Rate (mpy)'
+    },
+    size_max=35
+)
+
+# Add threshold line
+fig.add_hline(y=RAPID_GROWTH_THRESHOLD_MPY, line_dash="dash", line_color="red",
+              annotation_text=f"Alert threshold ({RAPID_GROWTH_THRESHOLD_MPY} mpy)",
+              annotation_position="right")
+
+fig.update_layout(
+    height=600,
+    hovermode='closest',
+    showlegend=False
+)
+
+fig.show()
+
+
+# In[21]:
+
+
+# =============================================================================
+# 7.5 Visualization: Rapid Growth Defects
+# =============================================================================
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# ─── Basic scatter: location vs growth rate ───
+plt.figure(figsize=(12, 6))
+
+# All good matches (background)
+plt.scatter(good['dist_new'], good['depth_growth_mpy'],
+            s=30, alpha=0.15, color='grey', label='All matches')
+
+# Rapid growth highlighted
+scatter = plt.scatter(rapid_growth['dist_new'], rapid_growth['depth_growth_mpy'],
+                      s=rapid_growth['abduction_score'] * 400,    # bigger = higher confidence
+                      c=rapid_growth['depth_growth_mpy'],         # color = growth rate
+                      cmap='OrRd', alpha=0.85, edgecolor='black',
+                      label='Rapid growth')
+
+plt.colorbar(scatter, label='Depth growth rate (mpy)')
+
+# Annotations for top 5 most dangerous
+top5 = rapid_growth.head(5)
+for i, row in top5.iterrows():
+    plt.annotate(f"{row['depth_growth_mpy']:.1f} mpy",
+                 (row['dist_new'], row['depth_growth_mpy']),
+                 xytext=(8, 8), textcoords='offset points',
+                 fontsize=9, color='darkred')
+
+plt.title('Rapidly Growing Defects – Size = Abduction Confidence', fontsize=14)
+plt.xlabel('Pipeline distance (corrected) [ft]')
+plt.ylabel('Depth growth rate [mpy]')
+plt.grid(True, alpha=0.3, linestyle='--')
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+
+# In[ ]:
+
+
+
+
